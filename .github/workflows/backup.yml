@@ -1,0 +1,96 @@
+# ============================================================================
+#  AgentPulse nightly backup — GitHub Actions
+#  ---------------------------------------------------------------------------
+#  Runs in GitHub's cloud, so it doesn't matter whether your PC is on.
+#  Free on public and private repos alike (well inside the free minutes).
+#
+#  Save this file in a repository as:  .github/workflows/backup.yml
+#
+#  Then add ONE secret in the repo:
+#     Settings -> Secrets and variables -> Actions -> New repository secret
+#     Name:  SUPABASE_DB_URL
+#     Value: your connection string from
+#            Supabase -> Settings -> Database -> Connection string -> URI
+#
+#  Nobody but you ever sees that value — not in logs, not in this file.
+# ============================================================================
+
+name: Nightly database backup
+
+on:
+  schedule:
+    - cron: '0 21 * * *'      # 02:00 Pakistan time (21:00 UTC the day before)
+  workflow_dispatch:           # lets you run it by hand from the Actions tab
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Install PostgreSQL client
+        run: |
+          sudo apt-get update -qq
+          # Match Supabase's major version so pg_dump doesn't refuse to run
+          sudo apt-get install -y postgresql-client-16 || sudo apt-get install -y postgresql-client
+          pg_dump --version
+
+      - name: Take the backup
+        env:
+          DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DB_URL}" ]; then
+            echo "::error::SUPABASE_DB_URL secret is not set. Add it in repo Settings -> Secrets."
+            exit 1
+          fi
+          STAMP=$(date -u +%Y-%m-%d_%H%M)
+          OUT="agentpulse-${STAMP}.sql.gz"
+
+          pg_dump "$DB_URL" \
+            --no-owner --no-acl \
+            --schema=public --schema=auth \
+            --exclude-table-data='auth.audit_log_entries' \
+            --exclude-table-data='auth.refresh_tokens' \
+            | gzip -9 > "$OUT"
+
+          echo "BACKUP_FILE=$OUT" >> "$GITHUB_ENV"
+          echo "Wrote $OUT ($(du -h "$OUT" | cut -f1))"
+
+      - name: Verify the backup is actually usable
+        run: |
+          set -euo pipefail
+          # A backup nobody checked is a rumour. Confirm the tables that matter
+          # are really in there before we call this a success.
+          MISSING=""
+          for t in profiles teachers students punches calls messages class_sessions; do
+            gunzip -c "$BACKUP_FILE" | grep -q "CREATE TABLE public.$t" || MISSING="$MISSING $t"
+          done
+          if [ -n "$MISSING" ]; then
+            echo "::error::Backup is missing tables:$MISSING"
+            exit 1
+          fi
+          POLICIES=$(gunzip -c "$BACKUP_FILE" | grep -c 'CREATE POLICY' || true)
+          ROWS=$(gunzip -c "$BACKUP_FILE" | grep -c '^COPY\|^INSERT' || true)
+          echo "All expected tables present. Policies: $POLICIES. Data blocks: $ROWS."
+          if [ "$POLICIES" -lt 20 ]; then
+            echo "::error::Only $POLICIES security policies in the dump — expected 30+. Investigate."
+            exit 1
+          fi
+
+      - name: Keep it
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BACKUP_FILE }}
+          path: ${{ env.BACKUP_FILE }}
+          retention-days: 30      # GitHub's max on the free plan is 90
+
+      - name: Summary
+        run: |
+          echo "### Backup complete" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**File:** $BACKUP_FILE" >> $GITHUB_STEP_SUMMARY
+          echo "**Size:** $(du -h "$BACKUP_FILE" | cut -f1)" >> $GITHUB_STEP_SUMMARY
+          echo "**Kept for:** 30 days" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Download it from the Artifacts section of this run." >> $GITHUB_STEP_SUMMARY
