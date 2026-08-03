@@ -30,9 +30,17 @@ jobs:
     steps:
       - name: Install PostgreSQL client
         run: |
+          set -euo pipefail
+          # Ubuntu ships an older client, and pg_dump flatly refuses to dump a
+          # server newer than itself. Pull the current client from the official
+          # PostgreSQL apt repo so this keeps working when Supabase upgrades.
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+            -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
           sudo apt-get update -qq
-          # Match Supabase's major version so pg_dump doesn't refuse to run
-          sudo apt-get install -y postgresql-client-16 || sudo apt-get install -y postgresql-client
+          sudo apt-get install -y postgresql-client-17
           pg_dump --version
 
       - name: Take the backup
