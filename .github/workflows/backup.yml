@@ -75,21 +75,31 @@ jobs:
           set -euo pipefail
           # A backup nobody checked is a rumour. Confirm the tables that matter
           # are really in there before we call this a success.
+          #
+          # Decompress once to a plain file rather than piping into grep. With
+          # `set -o pipefail`, `gunzip -c | grep -q` reports failure even on a
+          # match, because grep exits at the first hit and gunzip dies of a
+          # broken pipe. That made every table look missing.
+          gunzip -c "$BACKUP_FILE" > /tmp/dump.sql
+          echo "Uncompressed size: $(du -h /tmp/dump.sql | cut -f1)"
+
           MISSING=""
           for t in profiles teachers students punches calls messages class_sessions; do
-            gunzip -c "$BACKUP_FILE" | grep -q "CREATE TABLE public.$t" || MISSING="$MISSING $t"
+            grep -q "CREATE TABLE public.$t" /tmp/dump.sql || MISSING="$MISSING $t"
           done
           if [ -n "$MISSING" ]; then
             echo "::error::Backup is missing tables:$MISSING"
             exit 1
           fi
-          POLICIES=$(gunzip -c "$BACKUP_FILE" | grep -c 'CREATE POLICY' || true)
-          ROWS=$(gunzip -c "$BACKUP_FILE" | grep -c '^COPY\|^INSERT' || true)
+
+          POLICIES=$(grep -c 'CREATE POLICY' /tmp/dump.sql || true)
+          ROWS=$(grep -c '^COPY\|^INSERT' /tmp/dump.sql || true)
           echo "All expected tables present. Policies: $POLICIES. Data blocks: $ROWS."
           if [ "$POLICIES" -lt 20 ]; then
             echo "::error::Only $POLICIES security policies in the dump — expected 30+. Investigate."
             exit 1
           fi
+          rm -f /tmp/dump.sql
 
       - name: Keep it
         uses: actions/upload-artifact@v4
