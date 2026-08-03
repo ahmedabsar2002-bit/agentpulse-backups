@@ -1,0 +1,216 @@
+# ============================================================================
+#  AgentPulse restore test
+#  ---------------------------------------------------------------------------
+#  A backup you have never restored is a guess.
+#
+#  This takes a fresh backup, restores it into a brand-new empty PostgreSQL,
+#  and counts what actually came back — every table compared against the live
+#  database, row for row.
+#
+#  It only READS your real database. The restore happens inside a throwaway
+#  container that is destroyed when the job finishes. Nothing can touch
+#  production.
+#
+#  Save as:  .github/workflows/restore-test.yml
+#  Uses the same SUPABASE_DB_URL secret as the backup workflow.
+# ============================================================================
+
+name: Restore test
+
+on:
+  schedule:
+    - cron: '0 22 * * 0'      # Mondays 03:00 Pakistan time, weekly
+  workflow_dispatch:
+
+jobs:
+  restore-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: throwaway
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Install PostgreSQL client
+        run: |
+          set -euo pipefail
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+            -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql-client-17
+          echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
+
+      - name: Take a fresh backup and record the live row counts
+        env:
+          DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+          pg_dump --version
+
+          pg_dump "$DB_URL" \
+            --no-owner --no-acl \
+            --schema=public --schema=auth \
+            --exclude-table-data='auth.audit_log_entries' \
+            --exclude-table-data='auth.refresh_tokens' \
+            > source.sql
+          echo "Dump size: $(du -h source.sql | cut -f1)"
+
+          # Exact counts, not planner estimates — so the later comparison is
+          # real numbers against real numbers.
+          : > source_counts.csv
+          psql "$DB_URL" -At -c "
+            select c.relname from pg_class c
+            join pg_namespace ns on ns.oid = c.relnamespace
+            where ns.nspname='public' and c.relkind='r' order by 1;" \
+          | while IFS= read -r t; do
+              [ -z "$t" ] && continue
+              echo "$t,$(psql "$DB_URL" -At -c "select count(*) from public.\"$t\";")" >> source_counts.csv
+            done
+
+          echo "--- live database ---"
+          cat source_counts.csv
+
+      - name: Prepare an empty database
+        run: |
+          set -euo pipefail
+          ADMIN="postgresql://postgres:throwaway@localhost:5432/postgres"
+          psql "$ADMIN" -q -c "create database restoretest;"
+
+          TGT="postgresql://postgres:throwaway@localhost:5432/restoretest"
+
+          # Supabase's dump references roles that vanilla PostgreSQL lacks.
+          # Without them every policy saying "TO authenticated" fails to
+          # restore — and a restore that silently drops your security rules is
+          # worse than no restore at all. These must succeed.
+          psql "$TGT" -q -v ON_ERROR_STOP=1 <<'SQL'
+            create role anon;
+            create role authenticated;
+            create role service_role;
+            create role authenticator;
+            create role supabase_admin;
+            create role supabase_auth_admin;
+            create role supabase_storage_admin;
+            create role dashboard_user;
+            create schema if not exists extensions;
+          SQL
+
+          # These are nice-to-have; don't fail the run if the image lacks them.
+          psql "$TGT" -q -c 'create extension if not exists pgcrypto with schema extensions;' \
+            || echo "note: pgcrypto unavailable"
+          psql "$TGT" -q -c 'create extension if not exists "uuid-ossp" with schema extensions;' \
+            || echo "note: uuid-ossp unavailable"
+
+          echo "Empty database ready."
+
+      - name: Restore into it
+        run: |
+          set -euo pipefail
+          TGT="postgresql://postgres:throwaway@localhost:5432/restoretest"
+
+          # Deliberately not ON_ERROR_STOP. A handful of Supabase-specific
+          # statements are expected to fail against vanilla PostgreSQL
+          # ("schema public already exists" is the usual one). The assertions
+          # in the next step decide pass or fail — not the absence of noise.
+          psql "$TGT" -f source.sql > restore.log 2>&1 || true
+
+          echo "Errors during restore: $(grep -ci 'ERROR' restore.log || true)"
+          grep -i 'ERROR' restore.log | head -30 || echo "  none"
+
+      - name: Count what came back and assert
+        run: |
+          set -euo pipefail
+          TGT="postgresql://postgres:throwaway@localhost:5432/restoretest"
+
+          : > restored_counts.csv
+          psql "$TGT" -At -c "
+            select c.relname from pg_class c
+            join pg_namespace ns on ns.oid = c.relnamespace
+            where ns.nspname='public' and c.relkind='r' order by 1;" \
+          | while IFS= read -r t; do
+              [ -z "$t" ] && continue
+              echo "$t,$(psql "$TGT" -At -c "select count(*) from public.\"$t\";")" >> restored_counts.csv
+            done
+
+          echo "--- restored database ---"
+          cat restored_counts.csv
+          echo ""
+
+          FAIL=0
+          echo "--- table by table ---"
+          while IFS=',' read -r t n; do
+            [ -z "$t" ] && continue
+            got=$(grep "^$t," restored_counts.csv | cut -d',' -f2 || true)
+            if [ -z "$got" ]; then
+              echo "  FAIL  $t did not restore at all"; FAIL=1
+            elif [ "$n" -gt 0 ] && [ "$got" -eq 0 ]; then
+              echo "  FAIL  $t restored empty, live has $n rows"; FAIL=1
+            elif [ "$got" -lt "$n" ]; then
+              echo "  FAIL  $t short: restored $got of $n"; FAIL=1
+            else
+              echo "  ok    $t: live $n -> restored $got"
+            fi
+          done < source_counts.csv
+
+          TABLES=$(wc -l < restored_counts.csv)
+          POLICIES=$(psql "$TGT" -At -c "select count(*) from pg_policies where schemaname='public';")
+          RLS=$(psql "$TGT" -At -c "
+            select count(*) from pg_class c
+            join pg_namespace ns on ns.oid = c.relnamespace
+            where ns.nspname='public' and c.relkind='r' and c.relrowsecurity;")
+          USERS=$(psql "$TGT" -At -c "select count(*) from auth.users;")
+
+          echo ""
+          echo "--- security and access ---"
+          echo "  tables:        $TABLES"
+          echo "  policies:      $POLICIES"
+          echo "  RLS enabled:   $RLS"
+          echo "  auth users:    $USERS"
+
+          if [ "$POLICIES" -lt 20 ]; then
+            echo "::error::Only $POLICIES policies restored, expected 30+"; FAIL=1; fi
+          if [ "$RLS" -lt 8 ]; then
+            echo "::error::Only $RLS tables have RLS enabled, expected 10+"; FAIL=1; fi
+          if [ "$USERS" -lt 1 ]; then
+            echo "::error::No auth users restored — nobody could sign in"; FAIL=1; fi
+
+          if [ "$FAIL" -ne 0 ]; then
+            echo "::error::RESTORE TEST FAILED — your backups may not be recoverable."
+            {
+              echo "### Restore test FAILED"
+              echo ""
+              echo "The nightly backups exist but did not restore cleanly."
+              echo "Do not assume you are protected until this passes."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          {
+            echo "### Restore test passed"
+            echo ""
+            echo "A fresh backup was restored into an empty PostgreSQL 17 and checked:"
+            echo ""
+            echo "| Check | Result |"
+            echo "|---|---|"
+            echo "| Tables restored | $TABLES |"
+            echo "| Security policies | $POLICIES |"
+            echo "| Tables with RLS enabled | $RLS |"
+            echo "| Auth users (able to sign in) | $USERS |"
+            echo ""
+            echo "Row counts matched the live database for every table."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo ""
+          echo "RESTORE TEST PASSED"
